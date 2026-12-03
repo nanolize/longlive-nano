@@ -3,9 +3,10 @@ import math
 
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
+import torch.utils.checkpoint
 from diffusers.configuration_utils import ConfigMixin, register_to_config
 from diffusers.models.modeling_utils import ModelMixin
-from einops import repeat
 
 from .attention import flash_attention
 
@@ -13,58 +14,42 @@ __all__ = ['WanModel']
 
 
 def sinusoidal_embedding_1d(dim, position):
-    # preprocess
     assert dim % 2 == 0
     half = dim // 2
     position = position.type(torch.float64)
-
-    # calculation
-    sinusoid = torch.outer(
-        position, torch.pow(10000, -torch.arange(half).to(position).div(half)))
-    x = torch.cat([torch.cos(sinusoid), torch.sin(sinusoid)], dim=1)
-    return x
+    angles = torch.outer(position, torch.pow(10000, -torch.arange(half).to(position).div(half)))
+    return torch.cat([torch.cos(angles), torch.sin(angles)], dim=1)
 
 
-# @amp.autocast(enabled=False)
 def rope_params(max_seq_len, dim, theta=10000):
     assert dim % 2 == 0
-    freqs = torch.outer(
+    angles = torch.outer(
         torch.arange(max_seq_len),
-        1.0 / torch.pow(theta,
-                        torch.arange(0, dim, 2).to(torch.float64).div(dim)))
-    freqs = torch.polar(torch.ones_like(freqs), freqs)
-    return freqs
+        1.0 / torch.pow(theta, torch.arange(0, dim, 2).to(torch.float64).div(dim)))
+    return torch.polar(torch.ones_like(angles), angles)
 
 
-# @amp.autocast(enabled=False)
+def _rotate(x, grid_sizes, freqs, frames=0):
+    # x: [B, L, N, C]; grid_sizes: [B, 3] rows of (F, H, W); tokens past F*H*W are left unrotated.
+    # frames: first temporal position (int) or a tensor [F] of explicit temporal positions.
+    heads, c = x.size(2), x.size(3) // 2
+    t_freqs, h_freqs, w_freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
+    rotated = []
+    for sample, (f, h, w) in zip(x, grid_sizes.tolist()):
+        length = f * h * w
+        t_rows = t_freqs[frames.long()] if torch.is_tensor(frames) else t_freqs[frames:frames + f]
+        phases = torch.cat([
+            t_rows.view(f, 1, 1, -1).expand(f, h, w, -1),
+            h_freqs[:h].view(1, h, 1, -1).expand(f, h, w, -1),
+            w_freqs[:w].view(1, 1, w, -1).expand(f, h, w, -1),
+        ], dim=-1).reshape(length, 1, -1)
+        pairs = torch.view_as_complex(sample[:length].to(torch.float64).reshape(length, heads, -1, 2))
+        rotated.append(torch.cat([torch.view_as_real(pairs * phases).flatten(2), sample[length:]]))
+    return torch.stack(rotated).type_as(x)
+
+
 def rope_apply(x, grid_sizes, freqs):
-    n, c = x.size(2), x.size(3) // 2
-
-    # split freqs
-    freqs = freqs.split([c - 2 * (c // 3), c // 3, c // 3], dim=1)
-
-    # loop over samples
-    output = []
-    for i, (f, h, w) in enumerate(grid_sizes.tolist()):
-        seq_len = f * h * w
-
-        # precompute multipliers
-        x_i = torch.view_as_complex(x[i, :seq_len].to(torch.float64).reshape(
-            seq_len, n, -1, 2))
-        freqs_i = torch.cat([
-            freqs[0][:f].view(f, 1, 1, -1).expand(f, h, w, -1),
-            freqs[1][:h].view(1, h, 1, -1).expand(f, h, w, -1),
-            freqs[2][:w].view(1, 1, w, -1).expand(f, h, w, -1)
-        ],
-            dim=-1).reshape(seq_len, 1, -1)
-
-        # apply rotary embedding
-        x_i = torch.view_as_real(x_i * freqs_i).flatten(2)
-        x_i = torch.cat([x_i, x[i, seq_len:]])
-
-        # append to collection
-        output.append(x_i)
-    return torch.stack(output).type_as(x)
+    return _rotate(x, grid_sizes, freqs)
 
 
 class WanRMSNorm(nn.Module):
@@ -76,10 +61,6 @@ class WanRMSNorm(nn.Module):
         self.weight = nn.Parameter(torch.ones(dim))
 
     def forward(self, x):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L, C]
-        """
         return self._norm(x.float()).type_as(x) * self.weight
 
     def _norm(self, x):
@@ -92,11 +73,15 @@ class WanLayerNorm(nn.LayerNorm):
         super().__init__(dim, elementwise_affine=elementwise_affine, eps=eps)
 
     def forward(self, x):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L, C]
-        """
         return super().forward(x).type_as(x)
+
+
+def _qk_norm(dim, eps, enabled):
+    return WanRMSNorm(dim, eps=eps) if enabled else nn.Identity()
+
+
+def _feed_forward(dim, ffn_dim):
+    return nn.Sequential(nn.Linear(dim, ffn_dim), nn.GELU(approximate='tanh'), nn.Linear(ffn_dim, dim))
 
 
 class WanSelfAttention(nn.Module):
@@ -116,109 +101,54 @@ class WanSelfAttention(nn.Module):
         self.qk_norm = qk_norm
         self.eps = eps
 
-        # layers
         self.q = nn.Linear(dim, dim)
         self.k = nn.Linear(dim, dim)
         self.v = nn.Linear(dim, dim)
         self.o = nn.Linear(dim, dim)
-        self.norm_q = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
-        self.norm_k = WanRMSNorm(dim, eps=eps) if qk_norm else nn.Identity()
+        self.norm_q = _qk_norm(dim, eps, qk_norm)
+        self.norm_k = _qk_norm(dim, eps, qk_norm)
+
+    def _heads(self, x):
+        # [B, L, C] -> [B, L, num_heads, head_dim]
+        return x.view(x.size(0), -1, self.num_heads, self.head_dim)
+
+    def _keys_values(self, context):
+        return self._heads(self.norm_k(self.k(context))), self._heads(self.v(context))
 
     def forward(self, x, seq_lens, grid_sizes, freqs):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L, num_heads, C / num_heads]
-            seq_lens(Tensor): Shape [B]
-            grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
-            freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
-        """
-        b, s, n, d = *x.shape[:2], self.num_heads, self.head_dim
-
-        # query, key, value function
-        def qkv_fn(x):
-            q = self.norm_q(self.q(x)).view(b, s, n, d)
-            k = self.norm_k(self.k(x)).view(b, s, n, d)
-            v = self.v(x).view(b, s, n, d)
-            return q, k, v
-
-        q, k, v = qkv_fn(x)
-
+        q = self._heads(self.norm_q(self.q(x)))
+        k, v = self._keys_values(x)
         x = flash_attention(
             q=rope_apply(q, grid_sizes, freqs),
             k=rope_apply(k, grid_sizes, freqs),
             v=v,
             k_lens=seq_lens,
             window_size=self.window_size)
-
-        # output
-        x = x.flatten(2)
-        x = self.o(x)
-        return x
+        return self.o(x.flatten(2))
 
 
 class WanT2VCrossAttention(WanSelfAttention):
 
     def forward(self, x, context, context_lens, crossattn_cache=None):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L1, C]
-            context(Tensor): Shape [B, L2, C]
-            context_lens(Tensor): Shape [B]
-            crossattn_cache (List[dict], *optional*): Contains the cached key and value tensors for context embedding.
-        """
-        b, n, d = x.size(0), self.num_heads, self.head_dim
-
-        # compute query, key, value
-        q = self.norm_q(self.q(x)).view(b, -1, n, d)
-
-        if crossattn_cache is not None:
-            if not crossattn_cache["is_init"]:
-                crossattn_cache["is_init"] = True
-                k = self.norm_k(self.k(context)).view(b, -1, n, d)
-                v = self.v(context).view(b, -1, n, d)
-                crossattn_cache["k"] = k
-                crossattn_cache["v"] = v
-            else:
-                k = crossattn_cache["k"]
-                v = crossattn_cache["v"]
+        # crossattn_cache: dict with "k", "v", "is_init"; filled on first use and reused afterwards
+        q = self._heads(self.norm_q(self.q(x)))
+        if crossattn_cache is not None and crossattn_cache["is_init"]:
+            k, v = crossattn_cache["k"], crossattn_cache["v"]
         else:
-            k = self.norm_k(self.k(context)).view(b, -1, n, d)
-            v = self.v(context).view(b, -1, n, d)
-
-        # compute attention
-        x = flash_attention(q, k, v, k_lens=context_lens)
-
-        # output
-        x = x.flatten(2)
-        x = self.o(x)
-        return x
+            k, v = self._keys_values(context)
+            if crossattn_cache is not None:
+                crossattn_cache.update(is_init=True, k=k, v=v)
+        return self.o(flash_attention(q, k, v, k_lens=context_lens).flatten(2))
 
 
 class WanGanCrossAttention(WanSelfAttention):
 
     def forward(self, x, context, crossattn_cache=None):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L1, C]
-            context(Tensor): Shape [B, L2, C]
-            context_lens(Tensor): Shape [B]
-            crossattn_cache (List[dict], *optional*): Contains the cached key and value tensors for context embedding.
-        """
-        b, n, d = x.size(0), self.num_heads, self.head_dim
-
-        # compute query, key, value
-        qq = self.norm_q(self.q(context)).view(b, 1, -1, d)
-
-        kk = self.norm_k(self.k(x)).view(b, -1, n, d)
-        vv = self.v(x).view(b, -1, n, d)
-
-        # compute attention
-        x = flash_attention(qq, kk, vv)
-
-        # output
-        x = x.flatten(2)
-        x = self.o(x)
-        return x
+        # the register token (context) queries the video tokens x
+        b = x.size(0)
+        q = self.norm_q(self.q(context)).view(b, 1, -1, self.head_dim)
+        k, v = self._keys_values(x)
+        return self.o(flash_attention(q, k, v).flatten(2))
 
 
 class WanI2VCrossAttention(WanSelfAttention):
@@ -230,40 +160,20 @@ class WanI2VCrossAttention(WanSelfAttention):
                  qk_norm=True,
                  eps=1e-6):
         super().__init__(dim, num_heads, window_size, qk_norm, eps)
-
         self.k_img = nn.Linear(dim, dim)
         self.v_img = nn.Linear(dim, dim)
-        # self.alpha = nn.Parameter(torch.zeros((1, )))
-        self.norm_k_img = WanRMSNorm(
-            dim, eps=eps) if qk_norm else nn.Identity()
+        self.norm_k_img = _qk_norm(dim, eps, qk_norm)
 
     def forward(self, x, context, context_lens):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L1, C]
-            context(Tensor): Shape [B, L2, C]
-            context_lens(Tensor): Shape [B]
-        """
-        context_img = context[:, :257]
-        context = context[:, 257:]
-        b, n, d = x.size(0), self.num_heads, self.head_dim
-
-        # compute query, key, value
-        q = self.norm_q(self.q(x)).view(b, -1, n, d)
-        k = self.norm_k(self.k(context)).view(b, -1, n, d)
-        v = self.v(context).view(b, -1, n, d)
-        k_img = self.norm_k_img(self.k_img(context_img)).view(b, -1, n, d)
-        v_img = self.v_img(context_img).view(b, -1, n, d)
-        img_x = flash_attention(q, k_img, v_img, k_lens=None)
-        # compute attention
-        x = flash_attention(q, k, v, k_lens=context_lens)
-
-        # output
-        x = x.flatten(2)
-        img_x = img_x.flatten(2)
-        x = x + img_x
-        x = self.o(x)
-        return x
+        # the first 257 context tokens are CLIP image tokens, the rest is text
+        image_context, context = context[:, :257], context[:, 257:]
+        q = self._heads(self.norm_q(self.q(x)))
+        k, v = self._keys_values(context)
+        k_img = self._heads(self.norm_k_img(self.k_img(image_context)))
+        v_img = self._heads(self.v_img(image_context))
+        image_out = flash_attention(q, k_img, v_img, k_lens=None)
+        text_out = flash_attention(q, k, v, k_lens=context_lens)
+        return self.o(text_out.flatten(2) + image_out.flatten(2))
 
 
 WAN_CROSSATTENTION_CLASSES = {
@@ -292,24 +202,12 @@ class WanAttentionBlock(nn.Module):
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
 
-        # layers
         self.norm1 = WanLayerNorm(dim, eps)
-        self.self_attn = WanSelfAttention(dim, num_heads, window_size, qk_norm,
-                                          eps)
-        self.norm3 = WanLayerNorm(
-            dim, eps,
-            elementwise_affine=True) if cross_attn_norm else nn.Identity()
-        self.cross_attn = WAN_CROSSATTENTION_CLASSES[cross_attn_type](dim,
-                                                                      num_heads,
-                                                                      (-1, -1),
-                                                                      qk_norm,
-                                                                      eps)
+        self.self_attn = WanSelfAttention(dim, num_heads, window_size, qk_norm, eps)
+        self.norm3 = WanLayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
+        self.cross_attn = WAN_CROSSATTENTION_CLASSES[cross_attn_type](dim, num_heads, (-1, -1), qk_norm, eps)
         self.norm2 = WanLayerNorm(dim, eps)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, ffn_dim), nn.GELU(approximate='tanh'),
-            nn.Linear(ffn_dim, dim))
-
-        # modulation
+        self.ffn = _feed_forward(dim, ffn_dim)
         self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
 
     def forward(
@@ -322,36 +220,13 @@ class WanAttentionBlock(nn.Module):
         context,
         context_lens,
     ):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L, C]
-            e(Tensor): Shape [B, 6, C]
-            seq_lens(Tensor): Shape [B], length of each sequence in batch
-            grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
-            freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
-        """
-        # assert e.dtype == torch.float32
-        # with amp.autocast(dtype=torch.float32):
-        e = (self.modulation + e).chunk(6, dim=1)
-        # assert e[0].dtype == torch.float32
-
-        # self-attention
-        y = self.self_attn(
-            self.norm1(x) * (1 + e[1]) + e[0], seq_lens, grid_sizes,
-            freqs)
-        # with amp.autocast(dtype=torch.float32):
-        x = x + y * e[2]
-
-        # cross-attention & ffn function
-        def cross_attn_ffn(x, context, context_lens, e):
-            x = x + self.cross_attn(self.norm3(x), context, context_lens)
-            y = self.ffn(self.norm2(x) * (1 + e[4]) + e[3])
-            # with amp.autocast(dtype=torch.float32):
-            x = x + y * e[5]
-            return x
-
-        x = cross_attn_ffn(x, context, context_lens, e)
-        return x
+        # x: [B, L, C]; e: [B, 6, C] time modulation (shift, scale, gate for attention, then for the ffn)
+        shift_sa, scale_sa, gate_sa, shift_ff, scale_ff, gate_ff = (self.modulation + e).chunk(6, dim=1)
+        y = self.self_attn(self.norm1(x) * (1 + scale_sa) + shift_sa, seq_lens, grid_sizes, freqs)
+        x = x + y * gate_sa
+        x = x + self.cross_attn(self.norm3(x), context, context_lens)
+        y = self.ffn(self.norm2(x) * (1 + scale_ff) + shift_ff)
+        return x + y * gate_ff
 
 
 class GanAttentionBlock(nn.Module):
@@ -373,67 +248,14 @@ class GanAttentionBlock(nn.Module):
         self.cross_attn_norm = cross_attn_norm
         self.eps = eps
 
-        # layers
-        # self.norm1 = WanLayerNorm(dim, eps)
-        # self.self_attn = WanSelfAttention(dim, num_heads, window_size, qk_norm,
-        #   eps)
-        self.norm3 = WanLayerNorm(
-            dim, eps,
-            elementwise_affine=True) if cross_attn_norm else nn.Identity()
-
+        self.norm3 = WanLayerNorm(dim, eps, elementwise_affine=True) if cross_attn_norm else nn.Identity()
         self.norm2 = WanLayerNorm(dim, eps)
-        self.ffn = nn.Sequential(
-            nn.Linear(dim, ffn_dim), nn.GELU(approximate='tanh'),
-            nn.Linear(ffn_dim, dim))
+        self.ffn = _feed_forward(dim, ffn_dim)
+        self.cross_attn = WanGanCrossAttention(dim, num_heads, (-1, -1), qk_norm, eps)
 
-        self.cross_attn = WanGanCrossAttention(dim, num_heads,
-                                               (-1, -1),
-                                               qk_norm,
-                                               eps)
-
-        # modulation
-        # self.modulation = nn.Parameter(torch.randn(1, 6, dim) / dim**0.5)
-
-    def forward(
-        self,
-        x,
-        context,
-        # seq_lens,
-        # grid_sizes,
-        # freqs,
-        # context,
-        # context_lens,
-    ):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L, C]
-            e(Tensor): Shape [B, 6, C]
-            seq_lens(Tensor): Shape [B], length of each sequence in batch
-            grid_sizes(Tensor): Shape [B, 3], the second dimension contains (F, H, W)
-            freqs(Tensor): Rope freqs, shape [1024, C / num_heads / 2]
-        """
-        # assert e.dtype == torch.float32
-        # with amp.autocast(dtype=torch.float32):
-        # e = (self.modulation + e).chunk(6, dim=1)
-        # assert e[0].dtype == torch.float32
-
-        # # self-attention
-        # y = self.self_attn(
-        #     self.norm1(x) * (1 + e[1]) + e[0], seq_lens, grid_sizes,
-        #     freqs)
-        # # with amp.autocast(dtype=torch.float32):
-        # x = x + y * e[2]
-
-        # cross-attention & ffn function
-        def cross_attn_ffn(x, context):
-            token = context + self.cross_attn(self.norm3(x), context)
-            y = self.ffn(self.norm2(token)) + token  # * (1 + e[4]) + e[3])
-            # with amp.autocast(dtype=torch.float32):
-            # x = x + y * e[5]
-            return y
-
-        x = cross_attn_ffn(x, context)
-        return x
+    def forward(self, x, context):
+        token = context + self.cross_attn(self.norm3(x), context)
+        return self.ffn(self.norm2(token)) + token
 
 
 class Head(nn.Module):
@@ -445,40 +267,27 @@ class Head(nn.Module):
         self.patch_size = patch_size
         self.eps = eps
 
-        # layers
-        out_dim = math.prod(patch_size) * out_dim
         self.norm = WanLayerNorm(dim, eps)
-        self.head = nn.Linear(dim, out_dim)
-
-        # modulation
+        self.head = nn.Linear(dim, math.prod(patch_size) * out_dim)
         self.modulation = nn.Parameter(torch.randn(1, 2, dim) / dim**0.5)
 
     def forward(self, x, e):
-        r"""
-        Args:
-            x(Tensor): Shape [B, L1, C]
-            e(Tensor): Shape [B, C]
-        """
-        # assert e.dtype == torch.float32
-        # with amp.autocast(dtype=torch.float32):
-        e = (self.modulation + e.unsqueeze(1)).chunk(2, dim=1)
-        x = (self.head(self.norm(x) * (1 + e[1]) + e[0]))
-        return x
+        # x: [B, L, C]; e: [B, C]
+        shift, scale = (self.modulation + e.unsqueeze(1)).chunk(2, dim=1)
+        return self.head(self.norm(x) * (1 + scale) + shift)
 
 
 class MLPProj(torch.nn.Module):
 
     def __init__(self, in_dim, out_dim):
         super().__init__()
-
         self.proj = torch.nn.Sequential(
             torch.nn.LayerNorm(in_dim), torch.nn.Linear(in_dim, in_dim),
             torch.nn.GELU(), torch.nn.Linear(in_dim, out_dim),
             torch.nn.LayerNorm(out_dim))
 
     def forward(self, image_embeds):
-        clip_extra_context_tokens = self.proj(image_embeds)
-        return clip_extra_context_tokens
+        return self.proj(image_embeds)
 
 
 class RegisterTokens(nn.Module):
@@ -494,10 +303,71 @@ class RegisterTokens(nn.Module):
         nn.init.normal_(self.register_tokens, std=0.02)
 
 
+def _build_backbone(model, make_block, head_cls, hp):
+    # Constructor body shared with the causal models. hp holds the hyper-parameters and becomes
+    # plain attributes; module creation order fixes both state_dict order and RNG consumption.
+    assert hp['model_type'] in ['t2v', 'i2v']
+    vars(model).update(hp)
+    dim, patch_size, num_heads = hp['dim'], hp['patch_size'], hp['num_heads']
+
+    model.patch_embedding = nn.Conv3d(hp['in_dim'], dim, kernel_size=patch_size, stride=patch_size)
+    model.text_embedding = nn.Sequential(
+        nn.Linear(hp['text_dim'], dim), nn.GELU(approximate='tanh'), nn.Linear(dim, dim))
+    model.time_embedding = nn.Sequential(nn.Linear(hp['freq_dim'], dim), nn.SiLU(), nn.Linear(dim, dim))
+    model.time_projection = nn.Sequential(nn.SiLU(), nn.Linear(dim, dim * 6))
+
+    cross_attn_type = 't2v_cross_attn' if hp['model_type'] == 't2v' else 'i2v_cross_attn'
+    model.blocks = nn.ModuleList([make_block(cross_attn_type) for _ in range(hp['num_layers'])])
+    model.head = head_cls(dim, hp['out_dim'], patch_size, hp['eps'])
+
+    # plain attribute, not a buffer: .to(dtype) must not cast the complex128 table
+    assert (dim % num_heads) == 0 and (dim // num_heads) % 2 == 0
+    d = dim // num_heads
+    model.freqs = torch.cat([
+        rope_params(1024, d - 4 * (d // 6)),
+        rope_params(1024, 2 * (d // 6)),
+        rope_params(1024, 2 * (d // 6)),
+    ], dim=1)
+
+    if hp['model_type'] == 'i2v':
+        model.img_emb = MLPProj(1280, dim)
+
+    model.init_weights()
+    model.gradient_checkpointing = False
+
+
+def _embed_video(model, x, y, seq_len):
+    # x (and y, concatenated on channels): per-sample [C, F, H, W].
+    # Returns per-sample tokens [1, L, dim], grid_sizes [B, 3] and seq_lens [B].
+    device = model.patch_embedding.weight.device
+    if model.freqs.device != device:
+        model.freqs = model.freqs.to(device)
+    if y is not None:
+        x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
+    patches = [model.patch_embedding(u.unsqueeze(0)) for u in x]
+    grid_sizes = torch.stack([torch.tensor(u.shape[2:], dtype=torch.long) for u in patches])
+    tokens = [u.flatten(2).transpose(1, 2) for u in patches]
+    seq_lens = torch.tensor([u.size(1) for u in tokens], dtype=torch.long)
+    assert seq_lens.max() <= seq_len
+    return tokens, grid_sizes, seq_lens
+
+
+def _embed_context(model, context, clip_fea):
+    # context: per-sample [L, C] text embeddings, zero-padded to text_len
+    context = model.text_embedding(torch.stack([
+        torch.cat([u, u.new_zeros(model.text_len - u.size(0), u.size(1))]) for u in context]))
+    if clip_fea is not None:
+        context = torch.concat([model.img_emb(clip_fea), context], dim=1)
+    return context
+
+
+def _run_block(model, block, x, kwargs):
+    if torch.is_grad_enabled() and model.gradient_checkpointing:
+        return torch.utils.checkpoint.checkpoint(block, x, **kwargs, use_reentrant=False)
+    return block(x, **kwargs)
+
+
 class WanModel(ModelMixin, ConfigMixin):
-    r"""
-    Wan diffusion backbone supporting both text-to-video and image-to-video.
-    """
 
     ignore_for_config = [
         'patch_size', 'cross_attn_norm', 'qk_norm', 'text_dim', 'window_size'
@@ -522,103 +392,17 @@ class WanModel(ModelMixin, ConfigMixin):
                  qk_norm=True,
                  cross_attn_norm=True,
                  eps=1e-6):
-        r"""
-        Initialize the diffusion model backbone.
-
-        Args:
-            model_type (`str`, *optional*, defaults to 't2v'):
-                Model variant - 't2v' (text-to-video) or 'i2v' (image-to-video)
-            patch_size (`tuple`, *optional*, defaults to (1, 2, 2)):
-                3D patch dimensions for video embedding (t_patch, h_patch, w_patch)
-            text_len (`int`, *optional*, defaults to 512):
-                Fixed length for text embeddings
-            in_dim (`int`, *optional*, defaults to 16):
-                Input video channels (C_in)
-            dim (`int`, *optional*, defaults to 2048):
-                Hidden dimension of the transformer
-            ffn_dim (`int`, *optional*, defaults to 8192):
-                Intermediate dimension in feed-forward network
-            freq_dim (`int`, *optional*, defaults to 256):
-                Dimension for sinusoidal time embeddings
-            text_dim (`int`, *optional*, defaults to 4096):
-                Input dimension for text embeddings
-            out_dim (`int`, *optional*, defaults to 16):
-                Output video channels (C_out)
-            num_heads (`int`, *optional*, defaults to 16):
-                Number of attention heads
-            num_layers (`int`, *optional*, defaults to 32):
-                Number of transformer blocks
-            window_size (`tuple`, *optional*, defaults to (-1, -1)):
-                Window size for local attention (-1 indicates global attention)
-            qk_norm (`bool`, *optional*, defaults to True):
-                Enable query/key normalization
-            cross_attn_norm (`bool`, *optional*, defaults to False):
-                Enable cross-attention normalization
-            eps (`float`, *optional*, defaults to 1e-6):
-                Epsilon value for normalization layers
-        """
-
         super().__init__()
-
-        assert model_type in ['t2v', 'i2v']
-        self.model_type = model_type
-
-        self.patch_size = patch_size
-        self.text_len = text_len
-        self.in_dim = in_dim
-        self.dim = dim
-        self.ffn_dim = ffn_dim
-        self.freq_dim = freq_dim
-        self.text_dim = text_dim
-        self.out_dim = out_dim
-        self.num_heads = num_heads
-        self.num_layers = num_layers
-        self.window_size = window_size
-        self.qk_norm = qk_norm
-        self.cross_attn_norm = cross_attn_norm
-        self.eps = eps
         self.local_attn_size = 21
-
-        # embeddings
-        self.patch_embedding = nn.Conv3d(
-            in_dim, dim, kernel_size=patch_size, stride=patch_size)
-        self.text_embedding = nn.Sequential(
-            nn.Linear(text_dim, dim), nn.GELU(approximate='tanh'),
-            nn.Linear(dim, dim))
-
-        self.time_embedding = nn.Sequential(
-            nn.Linear(freq_dim, dim), nn.SiLU(), nn.Linear(dim, dim))
-        self.time_projection = nn.Sequential(
-            nn.SiLU(), nn.Linear(dim, dim * 6))
-
-        # blocks
-        cross_attn_type = 't2v_cross_attn' if model_type == 't2v' else 'i2v_cross_attn'
-        self.blocks = nn.ModuleList([
-            WanAttentionBlock(cross_attn_type, dim, ffn_dim, num_heads,
-                              window_size, qk_norm, cross_attn_norm, eps)
-            for _ in range(num_layers)
-        ])
-
-        # head
-        self.head = Head(dim, out_dim, patch_size, eps)
-
-        # buffers (don't use register_buffer otherwise dtype will be changed in to())
-        assert (dim % num_heads) == 0 and (dim // num_heads) % 2 == 0
-        d = dim // num_heads
-        self.freqs = torch.cat([
-            rope_params(1024, d - 4 * (d // 6)),
-            rope_params(1024, 2 * (d // 6)),
-            rope_params(1024, 2 * (d // 6))
-        ],
-            dim=1)
-
-        if model_type == 'i2v':
-            self.img_emb = MLPProj(1280, dim)
-
-        # initialize weights
-        self.init_weights()
-
-        self.gradient_checkpointing = False
+        _build_backbone(
+            self,
+            lambda cross_attn_type: WanAttentionBlock(
+                cross_attn_type, dim, ffn_dim, num_heads, window_size, qk_norm, cross_attn_norm, eps),
+            Head,
+            dict(model_type=model_type, patch_size=patch_size, text_len=text_len, in_dim=in_dim, dim=dim,
+                 ffn_dim=ffn_dim, freq_dim=freq_dim, text_dim=text_dim, out_dim=out_dim,
+                 num_heads=num_heads, num_layers=num_layers, window_size=window_size, qk_norm=qk_norm,
+                 cross_attn_norm=cross_attn_norm, eps=eps))
 
     def _set_gradient_checkpointing(self, module, value=False):
         self.gradient_checkpointing = value
@@ -628,11 +412,23 @@ class WanModel(ModelMixin, ConfigMixin):
         *args,
         **kwargs
     ):
-        # if kwargs.get('classify_mode', False) is True:
-        # kwargs.pop('classify_mode')
-        # return self._forward_classify(*args, **kwargs)
-        # else:
         return self._forward(*args, **kwargs)
+
+    def _prepare(self, x, t, context, seq_len, clip_fea, y):
+        # -> padded tokens [B, seq_len, dim], time embedding e [B, dim], block kwargs, grid_sizes
+        if self.model_type == 'i2v':
+            assert clip_fea is not None and y is not None
+        tokens, grid_sizes, seq_lens = _embed_video(self, x, y, seq_len)
+        x = torch.cat([F.pad(u, (0, 0, 0, seq_len - u.size(1))) for u in tokens])
+        e = self.time_embedding(sinusoidal_embedding_1d(self.freq_dim, t).type_as(x))
+        kwargs = dict(
+            e=self.time_projection(e).unflatten(1, (6, self.dim)),
+            seq_lens=seq_lens,
+            grid_sizes=grid_sizes,
+            freqs=self.freqs,
+            context=_embed_context(self, context, clip_fea),
+            context_lens=None)
+        return x, e, kwargs, grid_sizes
 
     def _forward(
         self,
@@ -649,127 +445,31 @@ class WanModel(ModelMixin, ConfigMixin):
         y=None,
         sink_recache_after_switch=False,
     ):
-        r"""
-        Forward pass through the diffusion model
+        # x: per-sample [C_in, F, H, W]; t: [B]; context: per-sample [L, C]; seq_len: padded token count.
+        # Returns [B, C_out, F, H, W], plus classifier logits in classify_mode.
+        x, e, kwargs, grid_sizes = self._prepare(x, t, context, seq_len, clip_fea, y)
 
-        Args:
-            x (List[Tensor]):
-                List of input video tensors, each with shape [C_in, F, H, W]
-            t (Tensor):
-                Diffusion timesteps tensor of shape [B]
-            context (List[Tensor]):
-                List of text embeddings each with shape [L, C]
-            seq_len (`int`):
-                Maximum sequence length for positional encoding
-            clip_fea (Tensor, *optional*):
-                CLIP image features for image-to-video mode
-            y (List[Tensor], *optional*):
-                Conditional video inputs for image-to-video mode, same shape as x
-
-        Returns:
-            List[Tensor]:
-                List of denoised video tensors with original input shapes [C_out, F, H / 8, W / 8]
-        """
-        if self.model_type == 'i2v':
-            assert clip_fea is not None and y is not None
-        # params
-        device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
-
-        if y is not None:
-            x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
-
-        # embeddings
-        x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
-        grid_sizes = torch.stack(
-            [torch.tensor(u.shape[2:], dtype=torch.long) for u in x])
-        x = [u.flatten(2).transpose(1, 2) for u in x]
-        seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.long)
-        assert seq_lens.max() <= seq_len
-        x = torch.cat([
-            torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
-                      dim=1) for u in x
-        ])
-
-        # time embeddings
-        # with amp.autocast(dtype=torch.float32):
-        e = self.time_embedding(
-            sinusoidal_embedding_1d(self.freq_dim, t).type_as(x))
-        e0 = self.time_projection(e).unflatten(1, (6, self.dim))
-        # assert e.dtype == torch.float32 and e0.dtype == torch.float32
-
-        # context
-        context_lens = None
-        context = self.text_embedding(
-            torch.stack([
-                torch.cat(
-                    [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
-                for u in context
-            ]))
-
-        if clip_fea is not None:
-            context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
-            context = torch.concat([context_clip, context], dim=1)
-
-        # arguments
-        kwargs = dict(
-            e=e0,
-            seq_lens=seq_lens,
-            grid_sizes=grid_sizes,
-            freqs=self.freqs,
-            context=context,
-            context_lens=context_lens)
-
-        def create_custom_forward(module):
-            def custom_forward(*inputs, **kwargs):
-                return module(*inputs, **kwargs)
-            return custom_forward
-
-        # TODO: Tune the number of blocks for feature extraction
-        final_x = None
         if classify_mode:
             assert register_tokens is not None
             assert gan_ca_blocks is not None
             assert cls_pred_branch is not None
+            registers = register_tokens().unsqueeze(0).expand(x.shape[0], -1, -1)
+            features = []
 
-            final_x = []
-            registers = repeat(register_tokens(), "n d -> b n d", b=x.shape[0])
-            # x = torch.cat([registers, x], dim=1)
-
-        gan_idx = 0
-        for ii, block in enumerate(self.blocks):
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                x = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(block),
-                    x, **kwargs,
-                    use_reentrant=False,
-                )
-            else:
-                x = block(x, **kwargs)
-
-            if classify_mode and ii in [13, 21, 29]:
-                gan_token = registers[:, gan_idx: gan_idx + 1]
-                final_x.append(gan_ca_blocks[gan_idx](x, gan_token))
-                gan_idx += 1
+        for index, block in enumerate(self.blocks):
+            x = _run_block(self, block, x, kwargs)
+            if classify_mode and index in [13, 21, 29]:
+                gan_index = len(features)
+                features.append(gan_ca_blocks[gan_index](x, registers[:, gan_index: gan_index + 1]))
 
         if classify_mode:
-            final_x = torch.cat(final_x, dim=1)
+            features = torch.cat(features, dim=1)
             if concat_time_embeddings:
-                final_x = cls_pred_branch(torch.cat([final_x, 10 * e[:, None, :]], dim=1).view(final_x.shape[0], -1))
-            else:
-                final_x = cls_pred_branch(final_x.view(final_x.shape[0], -1))
+                features = torch.cat([features, 10 * e[:, None, :]], dim=1)
+            logits = cls_pred_branch(features.view(features.shape[0], -1))
 
-        # head
-        x = self.head(x, e)
-
-        # unpatchify
-        x = self.unpatchify(x, grid_sizes)
-
-        if classify_mode:
-            return torch.stack(x), final_x
-
-        return torch.stack(x)
+        x = torch.stack(self.unpatchify(self.head(x, e), grid_sizes))
+        return (x, logits) if classify_mode else x
 
     def _forward_classify(
         self,
@@ -782,143 +482,34 @@ class WanModel(ModelMixin, ConfigMixin):
         clip_fea=None,
         y=None,
     ):
-        r"""
-        Feature extraction through the diffusion model
-
-        Args:
-            x (List[Tensor]):
-                List of input video tensors, each with shape [C_in, F, H, W]
-            t (Tensor):
-                Diffusion timesteps tensor of shape [B]
-            context (List[Tensor]):
-                List of text embeddings each with shape [L, C]
-            seq_len (`int`):
-                Maximum sequence length for positional encoding
-            clip_fea (Tensor, *optional*):
-                CLIP image features for image-to-video mode
-            y (List[Tensor], *optional*):
-                Conditional video inputs for image-to-video mode, same shape as x
-
-        Returns:
-            List[Tensor]:
-                List of video features with original input shapes [C_block, F, H / 8, W / 8]
-        """
-        if self.model_type == 'i2v':
-            assert clip_fea is not None and y is not None
-        # params
-        device = self.patch_embedding.weight.device
-        if self.freqs.device != device:
-            self.freqs = self.freqs.to(device)
-
-        if y is not None:
-            x = [torch.cat([u, v], dim=0) for u, v in zip(x, y)]
-
-        # embeddings
-        x = [self.patch_embedding(u.unsqueeze(0)) for u in x]
-        grid_sizes = torch.stack(
-            [torch.tensor(u.shape[2:], dtype=torch.long) for u in x])
-        x = [u.flatten(2).transpose(1, 2) for u in x]
-        seq_lens = torch.tensor([u.size(1) for u in x], dtype=torch.long)
-        assert seq_lens.max() <= seq_len
-        x = torch.cat([
-            torch.cat([u, u.new_zeros(1, seq_len - u.size(1), u.size(2))],
-                      dim=1) for u in x
-        ])
-
-        # time embeddings
-        # with amp.autocast(dtype=torch.float32):
-        e = self.time_embedding(
-            sinusoidal_embedding_1d(self.freq_dim, t).type_as(x))
-        e0 = self.time_projection(e).unflatten(1, (6, self.dim))
-        # assert e.dtype == torch.float32 and e0.dtype == torch.float32
-
-        # context
-        context_lens = None
-        context = self.text_embedding(
-            torch.stack([
-                torch.cat(
-                    [u, u.new_zeros(self.text_len - u.size(0), u.size(1))])
-                for u in context
-            ]))
-
-        if clip_fea is not None:
-            context_clip = self.img_emb(clip_fea)  # bs x 257 x dim
-            context = torch.concat([context_clip, context], dim=1)
-
-        # arguments
-        kwargs = dict(
-            e=e0,
-            seq_lens=seq_lens,
-            grid_sizes=grid_sizes,
-            freqs=self.freqs,
-            context=context,
-            context_lens=context_lens)
-
-        def create_custom_forward(module):
-            def custom_forward(*inputs, **kwargs):
-                return module(*inputs, **kwargs)
-            return custom_forward
-
-        # TODO: Tune the number of blocks for feature extraction
+        # features of the first 16 blocks, unpatchified to [B, dim // 4, F, H, W]
+        x, _, kwargs, grid_sizes = self._prepare(x, t, context, seq_len, clip_fea, y)
         for block in self.blocks[:16]:
-            if torch.is_grad_enabled() and self.gradient_checkpointing:
-                x = torch.utils.checkpoint.checkpoint(
-                    create_custom_forward(block),
-                    x, **kwargs,
-                    use_reentrant=False,
-                )
-            else:
-                x = block(x, **kwargs)
-
-        # unpatchify
-        x = self.unpatchify(x, grid_sizes, c=self.dim // 4)
-        return torch.stack(x)
+            x = _run_block(self, block, x, kwargs)
+        return torch.stack(self.unpatchify(x, grid_sizes, c=self.dim // 4))
 
     def unpatchify(self, x, grid_sizes, c=None):
-        r"""
-        Reconstruct video tensors from patch embeddings.
-
-        Args:
-            x (List[Tensor]):
-                List of patchified features, each with shape [L, C_out * prod(patch_size)]
-            grid_sizes (Tensor):
-                Original spatial-temporal grid dimensions before patching,
-                    shape [B, 3] (3 dimensions correspond to F_patches, H_patches, W_patches)
-
-        Returns:
-            List[Tensor]:
-                Reconstructed video tensors with shape [C_out, F, H / 8, W / 8]
-        """
-
+        # x: per-sample [L, c * prod(patch_size)]; grid_sizes: [B, 3] patch grid (F, H, W).
+        # Returns a list of [c, F * pt, H * ph, W * pw].
         c = self.out_dim if c is None else c
-        out = []
-        for u, v in zip(x, grid_sizes.tolist()):
-            u = u[:math.prod(v)].view(*v, *self.patch_size, c)
-            u = torch.einsum('fhwpqrc->cfphqwr', u)
-            u = u.reshape(c, *[i * j for i, j in zip(v, self.patch_size)])
-            out.append(u)
-        return out
+        videos = []
+        for tokens, grid in zip(x, grid_sizes.tolist()):
+            patches = tokens[:math.prod(grid)].view(*grid, *self.patch_size, c)
+            videos.append(patches.permute(6, 0, 3, 1, 4, 2, 5).reshape(
+                c, *[n * p for n, p in zip(grid, self.patch_size)]))
+        return videos
 
     def init_weights(self):
-        r"""
-        Initialize model parameters using Xavier initialization.
-        """
+        for module in self.modules():
+            if isinstance(module, nn.Linear):
+                nn.init.xavier_uniform_(module.weight)
+                if module.bias is not None:
+                    nn.init.zeros_(module.bias)
 
-        # basic init
-        for m in self.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.xavier_uniform_(m.weight)
-                if m.bias is not None:
-                    nn.init.zeros_(m.bias)
-
-        # init embeddings
         nn.init.xavier_uniform_(self.patch_embedding.weight.flatten(1))
-        for m in self.text_embedding.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=.02)
-        for m in self.time_embedding.modules():
-            if isinstance(m, nn.Linear):
-                nn.init.normal_(m.weight, std=.02)
+        for embedding in (self.text_embedding, self.time_embedding):
+            for module in embedding.modules():
+                if isinstance(module, nn.Linear):
+                    nn.init.normal_(module.weight, std=.02)
 
-        # init output layer
         nn.init.zeros_(self.head.head.weight)

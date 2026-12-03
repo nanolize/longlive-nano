@@ -1,106 +1,32 @@
-from abc import abstractmethod, ABC
+from abc import ABC, abstractmethod
+
 import torch
 
 
+def _double_with_alpha(scheduler, pred, xt, timestep):
+    # float64 on pred's device; returns pred, xt, sqrt(alpha_t), sqrt(1 - alpha_t)
+    alpha = scheduler.alphas_cumprod.double().to(pred.device)[timestep].reshape(-1, 1, 1, 1)
+    return pred.double(), xt.double().to(pred.device), alpha ** 0.5, (1 - alpha) ** 0.5
+
+
 class SchedulerInterface(ABC):
-    """
-    Base class for diffusion noise schedule.
-    """
-    alphas_cumprod: torch.Tensor  # [T], alphas for defining the noise schedule
+    alphas_cumprod: torch.Tensor  # [T]
 
     @abstractmethod
-    def add_noise(
-        self, clean_latent: torch.Tensor,
-        noise: torch.Tensor, timestep: torch.Tensor
-    ):
-        """
-        Diffusion forward corruption process.
-        Input:
-            - clean_latent: the clean latent with shape [B, C, H, W]
-            - noise: the noise with shape [B, C, H, W]
-            - timestep: the timestep with shape [B]
-        Output: the corrupted latent with shape [B, C, H, W]
-        """
+    def add_noise(self, clean_latent: torch.Tensor, noise: torch.Tensor, timestep: torch.Tensor):
         pass
 
-    def convert_x0_to_noise(
-        self, x0: torch.Tensor, xt: torch.Tensor,
-        timestep: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Convert the diffusion network's x0 prediction to noise predidction.
-        x0: the predicted clean data with shape [B, C, H, W]
-        xt: the input noisy data with shape [B, C, H, W]
-        timestep: the timestep with shape [B]
+    def convert_x0_to_noise(self, x0: torch.Tensor, xt: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        x0_d, xt_d, sqrt_alpha, sqrt_beta = _double_with_alpha(self, x0, xt, timestep)
+        return ((xt_d - sqrt_alpha * x0_d) / sqrt_beta).to(x0.dtype)
 
-        noise = (xt-sqrt(alpha_t)*x0) / sqrt(beta_t) (eq 11 in https://arxiv.org/abs/2311.18828)
-        """
-        # use higher precision for calculations
-        original_dtype = x0.dtype
-        x0, xt, alphas_cumprod = map(
-            lambda x: x.double().to(x0.device), [x0, xt,
-                                                 self.alphas_cumprod]
-        )
+    def convert_noise_to_x0(self, noise: torch.Tensor, xt: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        noise_d, xt_d, sqrt_alpha, sqrt_beta = _double_with_alpha(self, noise, xt, timestep)
+        return ((xt_d - sqrt_beta * noise_d) / sqrt_alpha).to(noise.dtype)
 
-        alpha_prod_t = alphas_cumprod[timestep].reshape(-1, 1, 1, 1)
-        beta_prod_t = 1 - alpha_prod_t
-
-        noise_pred = (xt - alpha_prod_t **
-                      (0.5) * x0) / beta_prod_t ** (0.5)
-        return noise_pred.to(original_dtype)
-
-    def convert_noise_to_x0(
-        self, noise: torch.Tensor, xt: torch.Tensor,
-        timestep: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Convert the diffusion network's noise prediction to x0 predidction.
-        noise: the predicted noise with shape [B, C, H, W]
-        xt: the input noisy data with shape [B, C, H, W]
-        timestep: the timestep with shape [B]
-
-        x0 = (x_t - sqrt(beta_t) * noise) / sqrt(alpha_t) (eq 11 in https://arxiv.org/abs/2311.18828)
-        """
-        # use higher precision for calculations
-        original_dtype = noise.dtype
-        noise, xt, alphas_cumprod = map(
-            lambda x: x.double().to(noise.device), [noise, xt,
-                                                    self.alphas_cumprod]
-        )
-        alpha_prod_t = alphas_cumprod[timestep].reshape(-1, 1, 1, 1)
-        beta_prod_t = 1 - alpha_prod_t
-
-        x0_pred = (xt - beta_prod_t **
-                   (0.5) * noise) / alpha_prod_t ** (0.5)
-        return x0_pred.to(original_dtype)
-
-    def convert_velocity_to_x0(
-        self, velocity: torch.Tensor, xt: torch.Tensor,
-        timestep: torch.Tensor
-    ) -> torch.Tensor:
-        """
-        Convert the diffusion network's velocity prediction to x0 predidction.
-        velocity: the predicted noise with shape [B, C, H, W]
-        xt: the input noisy data with shape [B, C, H, W]
-        timestep: the timestep with shape [B]
-
-        v = sqrt(alpha_t) * noise - sqrt(beta_t) x0
-        noise = (xt-sqrt(alpha_t)*x0) / sqrt(beta_t)
-        given v, x_t, we have
-        x0 = sqrt(alpha_t) * x_t - sqrt(beta_t) * v
-        see derivations https://chatgpt.com/share/679fb6c8-3a30-8008-9b0e-d1ae892dac56
-        """
-        # use higher precision for calculations
-        original_dtype = velocity.dtype
-        velocity, xt, alphas_cumprod = map(
-            lambda x: x.double().to(velocity.device), [velocity, xt,
-                                                       self.alphas_cumprod]
-        )
-        alpha_prod_t = alphas_cumprod[timestep].reshape(-1, 1, 1, 1)
-        beta_prod_t = 1 - alpha_prod_t
-
-        x0_pred = (alpha_prod_t ** 0.5) * xt - (beta_prod_t ** 0.5) * velocity
-        return x0_pred.to(original_dtype)
+    def convert_velocity_to_x0(self, velocity: torch.Tensor, xt: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
+        velocity_d, xt_d, sqrt_alpha, sqrt_beta = _double_with_alpha(self, velocity, xt, timestep)
+        return (sqrt_alpha * xt_d - sqrt_beta * velocity_d).to(velocity.dtype)
 
 
 class FlowMatchScheduler():
@@ -116,79 +42,51 @@ class FlowMatchScheduler():
         self.set_timesteps(num_inference_steps)
 
     def set_timesteps(self, num_inference_steps=100, denoising_strength=1.0, training=False):
-        sigma_start = self.sigma_min + \
-            (self.sigma_max - self.sigma_min) * denoising_strength
-        if self.extra_one_step:
-            self.sigmas = torch.linspace(
-                sigma_start, self.sigma_min, num_inference_steps + 1)[:-1]
-        else:
-            self.sigmas = torch.linspace(
-                sigma_start, self.sigma_min, num_inference_steps)
+        start = self.sigma_min + (self.sigma_max - self.sigma_min) * denoising_strength
+        extra = int(self.extra_one_step)
+        sigmas = torch.linspace(start, self.sigma_min, num_inference_steps + extra)[:num_inference_steps]
         if self.inverse_timesteps:
-            self.sigmas = torch.flip(self.sigmas, dims=[0])
-        self.sigmas = self.shift * self.sigmas / \
-            (1 + (self.shift - 1) * self.sigmas)
+            sigmas = sigmas.flip(0)
+        sigmas = self.shift * sigmas / (1 + (self.shift - 1) * sigmas)
         if self.reverse_sigmas:
-            self.sigmas = 1 - self.sigmas
-        self.timesteps = self.sigmas * self.num_train_timesteps
+            sigmas = 1 - sigmas
+        self.sigmas = sigmas
+        self.timesteps = sigmas * self.num_train_timesteps
         if training:
-            x = self.timesteps
-            y = torch.exp(-2 * ((x - num_inference_steps / 2) /
-                          num_inference_steps) ** 2)
-            y_shifted = y - y.min()
-            bsmntw_weighing = y_shifted * \
-                (num_inference_steps / y_shifted.sum())
-            self.linear_timesteps_weights = bsmntw_weighing
+            bell = torch.exp(-2 * ((self.timesteps - num_inference_steps / 2) / num_inference_steps) ** 2)
+            bell = bell - bell.min()
+            self.linear_timesteps_weights = bell * (num_inference_steps / bell.sum())
+
+    def _nearest_index(self, timestep, device):
+        # timestep: [B] or [B, T]; index of the closest schedule timestep for each entry.
+        # Moves the schedule to `device`, so read self.sigmas only after this call.
+        if timestep.ndim == 2:
+            timestep = timestep.flatten(0, 1)
+        self.sigmas = self.sigmas.to(device)
+        self.timesteps = self.timesteps.to(device)
+        return (self.timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs().argmin(dim=1)
 
     def step(self, model_output, timestep, sample, to_final=False):
-        if timestep.ndim == 2:
-            timestep = timestep.flatten(0, 1)
-        self.sigmas = self.sigmas.to(model_output.device)
-        self.timesteps = self.timesteps.to(model_output.device)
-        timestep_id = torch.argmin(
-            (self.timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-        sigma = self.sigmas[timestep_id].reshape(-1, 1, 1, 1)
-        if to_final or (timestep_id + 1 >= len(self.timesteps)).any():
-            sigma_ = 1 if (
-                self.inverse_timesteps or self.reverse_sigmas) else 0
+        index = self._nearest_index(timestep, model_output.device)
+        sigma = self.sigmas[index].reshape(-1, 1, 1, 1)
+        if to_final or (index + 1 >= len(self.timesteps)).any():
+            next_sigma = 1 if (self.inverse_timesteps or self.reverse_sigmas) else 0
         else:
-            sigma_ = self.sigmas[timestep_id + 1].reshape(-1, 1, 1, 1)
-        prev_sample = sample + model_output * (sigma_ - sigma)
-        return prev_sample
+            next_sigma = self.sigmas[index + 1].reshape(-1, 1, 1, 1)
+        return sample + model_output * (next_sigma - sigma)
 
     def add_noise(self, original_samples, noise, timestep):
-        """
-        Diffusion forward corruption process.
-        Input:
-            - clean_latent: the clean latent with shape [B*T, C, H, W]
-            - noise: the noise with shape [B*T, C, H, W]
-            - timestep: the timestep with shape [B*T]
-        Output: the corrupted latent with shape [B*T, C, H, W]
-        """
-        if timestep.ndim == 2:
-            timestep = timestep.flatten(0, 1)
-        self.sigmas = self.sigmas.to(noise.device)
-        self.timesteps = self.timesteps.to(noise.device)
-        timestep_id = torch.argmin(
-            (self.timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-        sigma = self.sigmas[timestep_id].reshape(-1, 1, 1, 1)
-        sample = (1 - sigma) * original_samples + sigma * noise
-        return sample.type_as(noise)
+        index = self._nearest_index(timestep, noise.device)
+        sigma = self.sigmas[index].reshape(-1, 1, 1, 1)
+        return ((1 - sigma) * original_samples + sigma * noise).type_as(noise)
 
     def training_target(self, sample, noise, timestep):
-        target = noise - sample
-        return target
+        return noise - sample
 
     def training_weight(self, timestep):
-        """
-        Input:
-            - timestep: the timestep with shape [B*T]
-        Output: the corresponding weighting [B*T]
-        """
         if timestep.ndim == 2:
             timestep = timestep.flatten(0, 1)
         self.linear_timesteps_weights = self.linear_timesteps_weights.to(timestep.device)
-        timestep_id = torch.argmin(
-            (self.timesteps.unsqueeze(1) - timestep.unsqueeze(0)).abs(), dim=0)
-        weights = self.linear_timesteps_weights[timestep_id]
-        return weights
+        # the schedule stays on its device here
+        index = (self.timesteps.unsqueeze(1) - timestep.unsqueeze(0)).abs().argmin(dim=0)
+        return self.linear_timesteps_weights[index]

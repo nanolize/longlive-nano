@@ -8,30 +8,25 @@ from transformers import AutoTokenizer
 
 __all__ = ['HuggingfaceTokenizer']
 
+_NO_PUNCTUATION = str.maketrans('', '', string.punctuation)
+
 
 def basic_clean(text):
-    text = ftfy.fix_text(text)
-    text = html.unescape(html.unescape(text))
-    return text.strip()
+    return html.unescape(html.unescape(ftfy.fix_text(text))).strip()
 
 
 def whitespace_clean(text):
-    text = re.sub(r'\s+', ' ', text)
-    text = text.strip()
-    return text
+    return re.sub(r'\s+', ' ', text).strip()
 
 
 def canonicalize(text, keep_punctuation_exact_string=None):
     text = text.replace('_', ' ')
     if keep_punctuation_exact_string:
         text = keep_punctuation_exact_string.join(
-            part.translate(str.maketrans('', '', string.punctuation))
-            for part in text.split(keep_punctuation_exact_string))
+            part.translate(_NO_PUNCTUATION) for part in text.split(keep_punctuation_exact_string))
     else:
-        text = text.translate(str.maketrans('', '', string.punctuation))
-    text = text.lower()
-    text = re.sub(r'\s+', ' ', text)
-    return text.strip()
+        text = text.translate(_NO_PUNCTUATION)
+    return whitespace_clean(text.lower())
 
 
 class HuggingfaceTokenizer:
@@ -41,42 +36,30 @@ class HuggingfaceTokenizer:
         self.name = name
         self.seq_len = seq_len
         self.clean = clean
-
-        # init tokenizer
         self.tokenizer = AutoTokenizer.from_pretrained(name, **kwargs)
         self.vocab_size = self.tokenizer.vocab_size
 
     def __call__(self, sequence, **kwargs):
         return_mask = kwargs.pop('return_mask', False)
-
-        # arguments
-        _kwargs = {'return_tensors': 'pt'}
+        options = {'return_tensors': 'pt'}
         if self.seq_len is not None:
-            _kwargs.update({
-                'padding': 'max_length',
-                'truncation': True,
-                'max_length': self.seq_len
-            })
-        _kwargs.update(**kwargs)
+            options.update(padding='max_length', truncation=True, max_length=self.seq_len)
+        options.update(kwargs)
 
-        # tokenization
         if isinstance(sequence, str):
             sequence = [sequence]
         if self.clean:
-            sequence = [self._clean(u) for u in sequence]
-        ids = self.tokenizer(sequence, **_kwargs)
-
-        # output
+            sequence = [self._clean(text) for text in sequence]
+        encoded = self.tokenizer(sequence, **options)
         if return_mask:
-            return ids.input_ids, ids.attention_mask
-        else:
-            return ids.input_ids
+            return encoded.input_ids, encoded.attention_mask
+        return encoded.input_ids
 
     def _clean(self, text):
-        if self.clean == 'whitespace':
+        if self.clean == 'canonicalize':
+            return canonicalize(basic_clean(text))
+        if self.clean in ('whitespace', 'lower'):
             text = whitespace_clean(basic_clean(text))
-        elif self.clean == 'lower':
-            text = whitespace_clean(basic_clean(text)).lower()
-        elif self.clean == 'canonicalize':
-            text = canonicalize(basic_clean(text))
+            if self.clean == 'lower':
+                text = text.lower()
         return text

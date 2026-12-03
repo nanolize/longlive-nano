@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import types
 from typing import List, Optional
+
 import torch
 from torch import nn
 
@@ -13,160 +14,98 @@ from wan.modules.t5 import umt5_xxl
 from wan.modules.causal_model import CausalWanModel
 from wan.modules.causal_model_infinity import CausalWanModel as CausalWanModelInfinity
 
+_WAN_DIR = "wan_models/Wan2.1-T2V-1.3B"
+
+
 class WanTextEncoder(torch.nn.Module):
     def __init__(self) -> None:
         super().__init__()
-
         self.text_encoder = umt5_xxl(
             encoder_only=True,
             return_tokenizer=False,
             dtype=torch.float32,
             device=torch.device('cpu')
         ).eval().requires_grad_(False)
-        self.text_encoder.load_state_dict(
-            torch.load("wan_models/Wan2.1-T2V-1.3B/models_t5_umt5-xxl-enc-bf16.pth",
-                       map_location='cpu', weights_only=False)
-        )
-        
-        # Move text encoder to GPU if available
+        self.text_encoder.load_state_dict(torch.load(
+            f"{_WAN_DIR}/models_t5_umt5-xxl-enc-bf16.pth", map_location='cpu', weights_only=False))
         if torch.cuda.is_available():
             self.text_encoder = self.text_encoder.cuda()
-
         self.tokenizer = HuggingfaceTokenizer(
-            name="wan_models/Wan2.1-T2V-1.3B/google/umt5-xxl/", seq_len=512, clean='whitespace')
+            name=f"{_WAN_DIR}/google/umt5-xxl/", seq_len=512, clean='whitespace')
 
     @property
     def device(self):
-        # Assume we are always on GPU
+        # inputs always go to the current CUDA device, wherever the weights are stored
         return torch.cuda.current_device()
 
     def forward(self, text_prompts: List[str]) -> dict:
-        ids, mask = self.tokenizer(
-            text_prompts, return_mask=True, add_special_tokens=True)
-        ids = ids.to(self.device)
-        mask = mask.to(self.device)
-        seq_lens = mask.gt(0).sum(dim=1).long()
+        ids, mask = self.tokenizer(text_prompts, return_mask=True, add_special_tokens=True)
+        ids, mask = ids.to(self.device), mask.to(self.device)
         context = self.text_encoder(ids, mask)
-        # ids = ids.to(torch.device('cpu'))
-        # mask = mask.to(torch.device('cpu'))
-        for u, v in zip(context, seq_lens):
-            u[v:] = 0.0  # set padding to 0.0
-
-        return {
-            "prompt_embeds": context
-        }
+        # zero the embeddings of padding tokens
+        seq_lens = mask.gt(0).sum(dim=1).long()
+        context[torch.arange(context.shape[1], device=context.device) >= seq_lens[:, None]] = 0.0
+        return {"prompt_embeds": context}
 
 
 class WanVAEWrapper(torch.nn.Module):
+    # Latents are [B, T, C, h, w] normalized per channel; pixels are [B, T, 3, H, W] in [-1, 1].
     def __init__(self):
         super().__init__()
-        mean = [
+        self.mean = torch.tensor([
             -0.7571, -0.7089, -0.9113, 0.1075, -0.1745, 0.9653, -0.1517, 1.5508,
             0.4134, -0.0715, 0.5517, -0.3632, -0.1922, -0.9497, 0.2503, -0.2921
-        ]
-        std = [
+        ], dtype=torch.float32)
+        self.std = torch.tensor([
             2.8184, 1.4541, 2.3275, 2.6558, 1.2196, 1.7708, 2.6052, 2.0743,
             3.2687, 2.1526, 2.8652, 1.5579, 1.6382, 1.1253, 2.8251, 1.9160
-        ]
-        self.mean = torch.tensor(mean, dtype=torch.float32)
-        self.std = torch.tensor(std, dtype=torch.float32)
-
-        # init model
+        ], dtype=torch.float32)
         self.model = _video_vae(
-            pretrained_path="wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth",
+            pretrained_path=f"{_WAN_DIR}/Wan2.1_VAE.pth",
             z_dim=16,
         ).eval().requires_grad_(False)
 
-    def encode_to_latent(self, pixel: torch.Tensor) -> torch.Tensor:
-        # pixel: [batch_size, num_channels, num_frames, height, width]
-        device, dtype = pixel.device, pixel.dtype
-        scale = [self.mean.to(device=device, dtype=dtype),
-                 1.0 / self.std.to(device=device, dtype=dtype)]
+    def _scale(self, like: torch.Tensor):
+        return [self.mean.to(device=like.device, dtype=like.dtype),
+                1.0 / self.std.to(device=like.device, dtype=like.dtype)]
 
-        output = [
-            self.model.encode(u.unsqueeze(0), scale).float().squeeze(0)
-            for u in pixel
-        ]
-        output = torch.stack(output, dim=0)
-        # from [batch_size, num_channels, num_frames, height, width]
-        # to [batch_size, num_frames, num_channels, height, width]
-        output = output.permute(0, 2, 1, 3, 4)
-        return output
+    def _decoder(self, latent: torch.Tensor, use_cache: bool):
+        if use_cache:
+            assert latent.shape[0] == 1, "Batch size must be 1 when using cache"
+        decode = self.model.cached_decode if use_cache else self.model.decode
+        scale = self._scale(latent)
+        return lambda z: decode(z.unsqueeze(0), scale).float().clamp_(-1, 1).squeeze(0)
+
+    def encode_to_latent(self, pixel: torch.Tensor) -> torch.Tensor:
+        # pixel: [B, 3, T, H, W]
+        scale = self._scale(pixel)
+        latent = torch.stack([self.model.encode(u.unsqueeze(0), scale).float().squeeze(0) for u in pixel], dim=0)
+        return latent.permute(0, 2, 1, 3, 4)
 
     def decode_to_pixel(self, latent: torch.Tensor, use_cache: bool = False) -> torch.Tensor:
-        zs = latent.permute(0, 2, 1, 3, 4)
-        if use_cache:
-            assert latent.shape[0] == 1, "Batch size must be 1 when using cache"
-
-        device, dtype = latent.device, latent.dtype
-        scale = [self.mean.to(device=device, dtype=dtype),
-                 1.0 / self.std.to(device=device, dtype=dtype)]
-
-        if use_cache:
-            decode_function = self.model.cached_decode
-        else:
-            decode_function = self.model.decode
-
-        output = []
-        for u in zs:
-            output.append(decode_function(u.unsqueeze(0), scale).float().clamp_(-1, 1).squeeze(0))
-        output = torch.stack(output, dim=0)
-        # from [batch_size, num_channels, num_frames, height, width]
-        # to [batch_size, num_frames, num_channels, height, width]
-        output = output.permute(0, 2, 1, 3, 4)
-        return output
+        decode = self._decoder(latent, use_cache)
+        pixel = torch.stack([decode(z) for z in latent.permute(0, 2, 1, 3, 4)], dim=0)
+        return pixel.permute(0, 2, 1, 3, 4)
 
     def decode_to_pixel_chunk(self, latent: torch.Tensor, use_cache: bool = False, chunk_size: int = 120) -> torch.Tensor:
-        """
-        Decode latent frames to pixel space.
-        
-        Args:
-            latent: Latent tensor with shape [batch_size, num_frames, num_channels, height, width]
-            use_cache: Whether to use cached decoding (for streaming)
-            chunk_size: Number of latent frames to decode at once (default 240 to avoid OOM)
-        
-        Returns:
-            Decoded video tensor with shape [batch_size, num_frames, num_channels, height, width]
-        """
-        # latent shape: [batch_size, num_frames, num_channels, height, width]
-        # zs shape after permute: [batch_size, num_channels, num_frames, height, width]
-        zs = latent.permute(0, 2, 1, 3, 4)
-        if use_cache:
-            assert latent.shape[0] == 1, "Batch size must be 1 when using cache"
-
-        device, dtype = latent.device, latent.dtype
-        scale = [self.mean.to(device=device, dtype=dtype),
-                 1.0 / self.std.to(device=device, dtype=dtype)]
-
-        if use_cache:
-            decode_function = self.model.cached_decode
-        else:
-            decode_function = self.model.decode
-
-        output = []
-        for u in zs:
-            num_frames = u.shape[1]
+        # Decodes at most chunk_size latent frames at a time to bound GPU memory; the result
+        # is on the CPU. Each chunk starts from a cleared VAE cache.
+        decode = self._decoder(latent, use_cache)
+        videos = []
+        for z in latent.permute(0, 2, 1, 3, 4):
+            num_frames = z.shape[1]
             if num_frames <= chunk_size:
-                decoded = decode_function(u.unsqueeze(0), scale).float().clamp_(-1, 1).squeeze(0)
-                decoded = decoded.cpu()
-            else:
-                decoded_chunks = []
-                for start_idx in range(0, num_frames, chunk_size):
-                    end_idx = min(start_idx + chunk_size, num_frames)
-                    chunk = u[:, start_idx:end_idx, :, :]  # [C, chunk_frames, H, W]
-                    self.model.clear_cache()
-                    decoded_chunk = decode_function(chunk.unsqueeze(0), scale).float().clamp_(-1, 1).squeeze(0)
-                    decoded_chunks.append(decoded_chunk.cpu())
-                    
-                    del decoded_chunk
-                    torch.cuda.empty_cache()
-                decoded = torch.cat(decoded_chunks, dim=1)
+                videos.append(decode(z).cpu())
+                continue
+            chunks = []
+            for start in range(0, num_frames, chunk_size):
                 self.model.clear_cache()
-            output.append(decoded)
-        
-        output = torch.stack(output, dim=0)
-        output = output.permute(0, 2, 1, 3, 4)
-        return output
+                chunks.append(decode(z[:, start:start + chunk_size]).cpu())
+                torch.cuda.empty_cache()
+            self.model.clear_cache()
+            videos.append(torch.cat(chunks, dim=1))
+        return torch.stack(videos, dim=0).permute(0, 2, 1, 3, 4)
+
 
 class WanDiffusionWrapper(torch.nn.Module):
     def __init__(
@@ -179,19 +118,15 @@ class WanDiffusionWrapper(torch.nn.Module):
             use_infinite_attention=False
     ):
         super().__init__()
-
+        model_dir = f"wan_models/{model_name}/"
         if is_causal:
-            if use_infinite_attention:
-                self.model = CausalWanModelInfinity.from_pretrained(
-                    f"wan_models/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size)
-            else:
-                self.model = CausalWanModel.from_pretrained(
-                    f"wan_models/{model_name}/", local_attn_size=local_attn_size, sink_size=sink_size)
+            model_cls = CausalWanModelInfinity if use_infinite_attention else CausalWanModel
+            self.model = model_cls.from_pretrained(model_dir, local_attn_size=local_attn_size, sink_size=sink_size)
         else:
-            self.model = WanModel.from_pretrained(f"wan_models/{model_name}/")
+            self.model = WanModel.from_pretrained(model_dir)
         self.model.eval()
 
-        # For non-causal diffusion, all frames share the same timestep
+        # the bidirectional model takes one timestep per sample, the causal one per frame
         self.uniform_timestep = not is_causal
 
         self.scheduler = FlowMatchScheduler(
@@ -199,83 +134,48 @@ class WanDiffusionWrapper(torch.nn.Module):
         )
         self.scheduler.set_timesteps(1000, training=True)
 
-        # self.seq_len = 1560 * local_attn_size if local_attn_size != -1 else 32760 # [1, 21, 16, 60, 104]
-        self.seq_len = 1560 * local_attn_size if local_attn_size > 21 else 32760 # [1, 21, 16, 60, 104]
+        # tokens of the whole sequence: 21 latent frames of 1560 tokens unless the window is longer
+        self.seq_len = 1560 * local_attn_size if local_attn_size > 21 else 32760
         self.post_init()
 
     def enable_gradient_checkpointing(self) -> None:
         self.model.enable_gradient_checkpointing()
 
     def adding_cls_branch(self, atten_dim=1536, num_class=4, time_embed_dim=0) -> None:
-        # NOTE: This is hard coded for WAN2.1-T2V-1.3B for now!!!!!!!!!!!!!!!!!!!!
+        # sized for Wan2.1-T2V-1.3B: three register tokens read by three GAN attention blocks
+        num_registers = 3
+        in_dim = atten_dim * num_registers + time_embed_dim
         self._cls_pred_branch = nn.Sequential(
-            # Input: [B, 384, 21, 60, 104]
-            nn.LayerNorm(atten_dim * 3 + time_embed_dim),
-            nn.Linear(atten_dim * 3 + time_embed_dim, 1536),
+            nn.LayerNorm(in_dim),
+            nn.Linear(in_dim, 1536),
             nn.SiLU(),
             nn.Linear(atten_dim, num_class)
         )
         self._cls_pred_branch.requires_grad_(True)
-        num_registers = 3
         self._register_tokens = RegisterTokens(num_registers=num_registers, dim=atten_dim)
         self._register_tokens.requires_grad_(True)
-
-        gan_ca_blocks = []
-        for _ in range(num_registers):
-            block = GanAttentionBlock()
-            gan_ca_blocks.append(block)
-        self._gan_ca_blocks = nn.ModuleList(gan_ca_blocks)
+        self._gan_ca_blocks = nn.ModuleList([GanAttentionBlock() for _ in range(num_registers)])
         self._gan_ca_blocks.requires_grad_(True)
-        # self.has_cls_branch = True
+
+    @staticmethod
+    def _sigma(scheduler, timestep: torch.Tensor, device) -> torch.Tensor:
+        # float64 sigma of the schedule step closest to each timestep [N], shaped [N, 1, 1, 1]
+        timesteps = scheduler.timesteps.double().to(device)
+        index = (timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs().argmin(dim=1)
+        return scheduler.sigmas.double().to(device)[index].reshape(-1, 1, 1, 1)
 
     def _convert_flow_pred_to_x0(self, flow_pred: torch.Tensor, xt: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
-        """
-        Convert flow matching's prediction to x0 prediction.
-        flow_pred: the prediction with shape [B, C, H, W]
-        xt: the input noisy data with shape [B, C, H, W]
-        timestep: the timestep with shape [B]
-
-        pred = noise - x0
-        x_t = (1-sigma_t) * x0 + sigma_t * noise
-        we have x0 = x_t - sigma_t * pred
-        see derivations https://chatgpt.com/share/67bf8589-3d04-8008-bc6e-4cf1a24e2d0e
-        """
-        # use higher precision for calculations
-        original_dtype = flow_pred.dtype
-        flow_pred, xt, sigmas, timesteps = map(
-            lambda x: x.double().to(flow_pred.device), [flow_pred, xt,
-                                                        self.scheduler.sigmas,
-                                                        self.scheduler.timesteps]
-        )
-
-        timestep_id = torch.argmin(
-            (timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-        sigma_t = sigmas[timestep_id].reshape(-1, 1, 1, 1)
-        x0_pred = xt - sigma_t * flow_pred
-        return x0_pred.to(original_dtype)
+        # flow = noise - x0 and x_t = (1 - sigma) x0 + sigma noise, hence x0 = x_t - sigma flow.
+        # All tensors [N, C, H, W], timestep [N]; computed in float64.
+        device = flow_pred.device
+        sigma = self._sigma(self.scheduler, timestep, device)
+        return (xt.double().to(device) - sigma * flow_pred.double()).to(flow_pred.dtype)
 
     @staticmethod
     def _convert_x0_to_flow_pred(scheduler, x0_pred: torch.Tensor, xt: torch.Tensor, timestep: torch.Tensor) -> torch.Tensor:
-        """
-        Convert x0 prediction to flow matching's prediction.
-        x0_pred: the x0 prediction with shape [B, C, H, W]
-        xt: the input noisy data with shape [B, C, H, W]
-        timestep: the timestep with shape [B]
-
-        pred = (x_t - x_0) / sigma_t
-        """
-        # use higher precision for calculations
-        original_dtype = x0_pred.dtype
-        x0_pred, xt, sigmas, timesteps = map(
-            lambda x: x.double().to(x0_pred.device), [x0_pred, xt,
-                                                      scheduler.sigmas,
-                                                      scheduler.timesteps]
-        )
-        timestep_id = torch.argmin(
-            (timesteps.unsqueeze(0) - timestep.unsqueeze(1)).abs(), dim=1)
-        sigma_t = sigmas[timestep_id].reshape(-1, 1, 1, 1)
-        flow_pred = (xt - x0_pred) / sigma_t
-        return flow_pred.to(original_dtype)
+        device = x0_pred.device
+        sigma = WanDiffusionWrapper._sigma(scheduler, timestep, device)
+        return ((xt.double().to(device) - x0_pred.double()) / sigma).to(x0_pred.dtype)
 
     def forward(
         self,
@@ -290,59 +190,35 @@ class WanDiffusionWrapper(torch.nn.Module):
         cache_start: Optional[int] = None,
         sink_recache_after_switch=False
     ) -> torch.Tensor:
-        prompt_embeds = conditional_dict["prompt_embeds"]
-
-        # [B, F] -> [B]
-        if self.uniform_timestep:
-            input_timestep = timestep[:, 0]
-        else:
-            input_timestep = timestep
-
-        logits = None
-        # X0 prediction
+        # noisy_image_or_video: [B, T, C, H, W]; timestep: [B, T].
+        # Returns (flow_pred, pred_x0), both [B, T, C, H, W], plus logits in classify_mode.
+        model_kwargs = dict(
+            t=timestep[:, 0] if self.uniform_timestep else timestep,
+            context=conditional_dict["prompt_embeds"],
+            seq_len=self.seq_len,
+            sink_recache_after_switch=sink_recache_after_switch,
+        )
+        classify = False
         if kv_cache is not None:
-            flow_pred = self.model(
-                noisy_image_or_video.permute(0, 2, 1, 3, 4),
-                t=input_timestep, context=prompt_embeds,
-                seq_len=self.seq_len,
-                kv_cache=kv_cache,
-                crossattn_cache=crossattn_cache,
-                current_start=current_start,
-                cache_start=cache_start,
-                sink_recache_after_switch=sink_recache_after_switch
-            ).permute(0, 2, 1, 3, 4)
-        else:
-            if clean_x is not None:
-                # teacher forcing
-                flow_pred = self.model(
-                    noisy_image_or_video.permute(0, 2, 1, 3, 4),
-                    t=input_timestep, context=prompt_embeds,
-                    seq_len=self.seq_len,
-                    clean_x=clean_x.permute(0, 2, 1, 3, 4),
-                    aug_t=aug_t,
-                    sink_recache_after_switch=sink_recache_after_switch
-                ).permute(0, 2, 1, 3, 4)
-            else:
-                if classify_mode:
-                    flow_pred, logits = self.model(
-                        noisy_image_or_video.permute(0, 2, 1, 3, 4),
-                        t=input_timestep, context=prompt_embeds,
-                        seq_len=self.seq_len,
-                        classify_mode=True,
-                        register_tokens=self._register_tokens,
-                        cls_pred_branch=self._cls_pred_branch,
-                        gan_ca_blocks=self._gan_ca_blocks,
-                        concat_time_embeddings=concat_time_embeddings,
-                        sink_recache_after_switch=sink_recache_after_switch
-                    )
-                    flow_pred = flow_pred.permute(0, 2, 1, 3, 4)
-                else:
-                    flow_pred = self.model(
-                        noisy_image_or_video.permute(0, 2, 1, 3, 4),
-                        t=input_timestep, context=prompt_embeds,
-                        seq_len=self.seq_len,
-                        sink_recache_after_switch=sink_recache_after_switch
-                    ).permute(0, 2, 1, 3, 4)
+            model_kwargs.update(
+                kv_cache=kv_cache, crossattn_cache=crossattn_cache,
+                current_start=current_start, cache_start=cache_start)
+        elif clean_x is not None:
+            # teacher forcing
+            model_kwargs.update(clean_x=clean_x.permute(0, 2, 1, 3, 4), aug_t=aug_t)
+        elif classify_mode:
+            classify = True
+            model_kwargs.update(
+                classify_mode=True,
+                register_tokens=self._register_tokens,
+                cls_pred_branch=self._cls_pred_branch,
+                gan_ca_blocks=self._gan_ca_blocks,
+                concat_time_embeddings=concat_time_embeddings)
+
+        flow_pred = self.model(noisy_image_or_video.permute(0, 2, 1, 3, 4), **model_kwargs)
+        if classify:
+            flow_pred, logits = flow_pred
+        flow_pred = flow_pred.permute(0, 2, 1, 3, 4)
 
         pred_x0 = self._convert_flow_pred_to_x0(
             flow_pred=flow_pred.flatten(0, 1),
@@ -350,29 +226,15 @@ class WanDiffusionWrapper(torch.nn.Module):
             timestep=timestep.flatten(0, 1)
         ).unflatten(0, flow_pred.shape[:2])
 
-        if logits is not None:
+        if classify:
             return flow_pred, pred_x0, logits
-
         return flow_pred, pred_x0
 
     def get_scheduler(self) -> SchedulerInterface:
-        """
-        Update the current scheduler with the interface's static method
-        """
-        scheduler = self.scheduler
-        scheduler.convert_x0_to_noise = types.MethodType(
-            SchedulerInterface.convert_x0_to_noise, scheduler)
-        scheduler.convert_noise_to_x0 = types.MethodType(
-            SchedulerInterface.convert_noise_to_x0, scheduler)
-        scheduler.convert_velocity_to_x0 = types.MethodType(
-            SchedulerInterface.convert_velocity_to_x0, scheduler)
-        self.scheduler = scheduler
-        return scheduler
+        # gives the flow scheduler the x0 / noise / velocity conversions of SchedulerInterface
+        for name in ("convert_x0_to_noise", "convert_noise_to_x0", "convert_velocity_to_x0"):
+            setattr(self.scheduler, name, types.MethodType(getattr(SchedulerInterface, name), self.scheduler))
+        return self.scheduler
 
     def post_init(self):
-        """
-        A few custom initialization steps that should be called after the object is created.
-        Currently, the only one we have is to bind a few methods to scheduler.
-        We can gradually add more methods here if needed.
-        """
         self.get_scheduler()

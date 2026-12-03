@@ -1,0 +1,25 @@
+# Inference-only dependencies (inference.py, interactive_inference.py, infinity config).
+torch==2.7.1
+torchvision==0.22.1
+# FlashAttention 2 is required: wan/modules/model.py calls flash_attention directly.
+flash-attn @ https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu12torch2.7cxx11abiTRUE-cp312-cp312-linux_x86_64.whl
+diffusers==0.31.0
+transformers>=4.49.0,<5
+tokenizers>=0.20.3
+accelerate>=1.1.1
+peft
+omegaconf
+einops
+easydict
+ftfy
+regex
+sentencepiece
+tqdm
+numpy<2.3
+pillow
+imageio
+imageio-ffmpeg
+av==13.1.0
+datasets
+lmdb
+pytest
