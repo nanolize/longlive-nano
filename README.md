@@ -1,8 +1,8 @@
 > [!IMPORTANT]
-> **This repository is a [*nanolized*](https://nanolize.github.io/nanolize-project-page/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192)** (`v1.0` / `949a935b`, delivery `v3`).
+> **This repository is a [*nanolized*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192)** (`v1.0` / `949a935b`, delivery `v3`).
 > **−72.3% source tokens** (Python `16,239 → 4,326` lines, `−73.4%`; `53 → 29` files) · **All 3 inference modes kept** (Base, Interactive, Infinity; training omitted) · **36 / 36 frozen behavior checks pass**
 >
-> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nanolize.github.io/nanolize-project-page/results/longlive/)**.
+> 👉 **Read [`README_NANO.md`](README_NANO.md)** for full nanolization metrics, verification evidence, benchmarks, differences from upstream, and known gaps, or view the **[interactive verification demo](https://nvlabs.github.io/nanolize/results/longlive/)**.
 > The original upstream README is preserved below.
 
 ---

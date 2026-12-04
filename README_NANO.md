@@ -4,14 +4,14 @@
 
 # longlive-nano
 
-[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/)
+[![nanolized by nanolize](https://img.shields.io/badge/nanolized_by-nanolize-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/)
 [![Upstream](https://img.shields.io/badge/upstream-NVlabs%2FLongLive%40949a935b-050607?style=flat&labelColor=16181B)](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192)
 [![Source Tokens](https://img.shields.io/badge/source_tokens-%E2%88%9272.3%25-76B900?style=flat&labelColor=050607)](#2-size--scope-breakdown)
 [![Behavior Checks](https://img.shields.io/badge/behavior_checks-36%2F36_pass-76B900?style=flat&labelColor=050607)](#3-verification--benchmarks)
 [![License](https://img.shields.io/badge/license-Apache--2.0-4C7614?style=flat&labelColor=050607)](LICENSE)
-[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nanolize.github.io/nanolize-project-page/results/longlive/)
+[![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/longlive/)
 
-A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`; `LongLive-nanolized-v3`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`; `LongLive-nanolized-v3`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
 
 > The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 8a6b4309 8bb62c40` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
@@ -30,7 +30,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) inference-only
 | **Kept Verbatim** | `10` config/example/script/license files (`.gitignore`, `LICENSE`, `configs/longlive_*.yaml`, `example/*`, `inference.sh`, `interactive_inference.sh`, `wan/modules/__init__.py`) |
 | **Behavior Checks** | **36 / 36 passed** (`38` test & golden fixture files included under `tests/`: CPU unit tests, GPU end-to-end tests with `3` golden `.npz` baselines, and `33` contract/scenario/benchmark files under `tests/nanolize_contracts/`) |
 | **Harness & Agent** | *nanolize* (`LongLive-nanolized-v3`) · Claude Fable 5.2 (`scope=selected`, inference-only) · `$140.00` · `5h 59min` |
-| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) |
+| **Interactive Demo** | [nvlabs.github.io/nanolize/results/longlive/](https://nvlabs.github.io/nanolize/results/longlive/) |
 
 ---
 
@@ -65,7 +65,7 @@ Measured across non-test source files (excluding `tests/`; tiktoken `cl100k_base
 
 ### 3.2 Project-Page Demo Reference (H100 Video Equivalence & Speed)
 
-The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) evaluates the code of this repository against the original at the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`), after delivery:
+The interactive project-page demo at [nvlabs.github.io/nanolize/results/longlive/](https://nvlabs.github.io/nanolize/results/longlive/) evaluates the code of this repository against the original at the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`), after delivery:
 - **Pre-encoder frame equivalence**: `5,730 / 5,730` frames bit-identical across all 3 modes (Base 30s / 477 frames, Interactive 60s / 957 frames with 5 prompt switches, Infinity 90s / 1,431 frames).
 - **H100 speed**: Base `12.74 → 12.76 FPS` (`+0.2%`), Interactive `12.35 → 12.39 FPS` (`+0.4%`), Infinity `11.51 → 11.57 FPS` (`+0.6%`), single block generation `0.580 s → 0.582 s` (`+0.4%`); the original was run twice, and its two runs are `0.2%`–`0.3%` apart.
 - This repository specifically archives the updated **v3** delivery (`−72.3%` source tokens, `36 / 36` frozen behavior checks).
@@ -142,9 +142,9 @@ python -m pytest tests
 
 ## 7. About *nanolize*, License & Citation
 
-[*nanolize*](https://nanolize.github.io/nanolize-project-page/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
+[*nanolize*](https://nvlabs.github.io/nanolize/) rewrites a repository from scratch into a nano one — cutting code tokens while preserving selected behaviors under frozen verification.
 
-- **Project Page**: [nanolize.github.io/nanolize-project-page/](https://nanolize.github.io/nanolize-project-page/)
+- **Project Page**: [nvlabs.github.io/nanolize/](https://nvlabs.github.io/nanolize/)
 - **Documentation**: [ggeeyyi.github.io/nanolize-docs/](https://ggeeyyi.github.io/nanolize-docs/)
 - **Organization**: [github.com/nanolize](https://github.com/nanolize)
 
