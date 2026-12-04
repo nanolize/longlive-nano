@@ -13,7 +13,7 @@
 
 A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`; `LongLive-nanolized-v3`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
 
-> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff HEAD~1 HEAD`.
+> The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 8a6b4309 8bb62c40` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
 
@@ -30,7 +30,7 @@ A [*nanolize*](https://nanolize.github.io/nanolize-project-page/) inference-only
 | **Kept Verbatim** | `10` config/example/script/license files (`.gitignore`, `LICENSE`, `configs/longlive_*.yaml`, `example/*`, `inference.sh`, `interactive_inference.sh`, `wan/modules/__init__.py`) |
 | **Behavior Checks** | **36 / 36 passed** (`38` test & golden fixture files included under `tests/`: CPU unit tests, GPU end-to-end tests with `3` golden `.npz` baselines, and `33` contract/scenario/benchmark files under `tests/nanolize_contracts/`) |
 | **Harness & Agent** | *nanolize* (`LongLive-nanolized-v3`) · Claude Fable 5.2 (`scope=selected`, inference-only) · `$140.00` · `5h 59min` |
-| **Companion Project Demo** | [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) *(showcases the companion v2 inference-only run with H100 video equivalence & FPS benchmarks)* |
+| **Interactive Demo** | [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) |
 
 ---
 
@@ -63,11 +63,11 @@ Measured across non-test source files (excluding `tests/`; tiktoken `cl100k_base
 | **Frozen behavior checks** | **36 / 36 pass** | CPU unit tests (`tests/test_inference_units_cpu.py`), GPU end-to-end tests (`tests/test_inference_e2e_gpu.py` against `tests/golden/*.npz`), and `33` contract, scenario, and GPU benchmark files across 12 modules under `tests/nanolize_contracts/` |
 | **GPU performance benchmark** | Included | `tests/nanolize_contracts/flash_attention_d45020a4/bench_flash_attention_gpu.py` |
 
-### 3.2 Companion Project Demo Reference (H100 Video Equivalence & Speed)
+### 3.2 Project-Page Demo Reference (H100 Video Equivalence & Speed)
 
-The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) evaluates the companion v2 inference-only run from the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`):
+The interactive project-page demo at [nanolize.github.io/nanolize-project-page/results/longlive/](https://nanolize.github.io/nanolize-project-page/results/longlive/) evaluates the code of this repository against the original at the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`), after delivery:
 - **Pre-encoder frame equivalence**: `5,730 / 5,730` frames bit-identical across all 3 modes (Base 30s / 477 frames, Interactive 60s / 957 frames with 5 prompt switches, Infinity 90s / 1,431 frames).
-- **H100 speed**: Base `12.8 → 13.4 FPS` (`+4.7%`), Interactive `12.4 → 12.9 FPS` (`+4.5%`), Infinity `11.5 → 12.0 FPS` (`+4.8%`), single block generation `0.582 s → 0.559 s` (`−4.0%`).
+- **H100 speed**: Base `12.74 → 12.76 FPS` (`+0.2%`), Interactive `12.35 → 12.39 FPS` (`+0.4%`), Infinity `11.51 → 11.57 FPS` (`+0.6%`), single block generation `0.580 s → 0.582 s` (`+0.4%`); the original was run twice, and its two runs are `0.2%`–`0.3%` apart.
 - This repository specifically archives the updated **v3** delivery (`−72.3%` source tokens, `36 / 36` frozen behavior checks).
 
 ---
@@ -136,7 +136,7 @@ python -m pytest tests
 - **Test & dependency scaffolding added**: `requirements-inference.txt`, `pytest.ini`, `tests/golden/*.npz`, and `tests/nanolize_contracts/` were added for reproducible verification.
 - **Non-functional repo files trimmed**: `assets/`, training configs/scripts, and docs were removed during nanolization.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here (with `assets/*` image links pointed at commit `949a935b`), and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`HEAD~1`) is the unmodified upstream snapshot at `949a935b`; Commit 2 (`HEAD`) applies the nanolized rewrite and documentation.
+- **Inspecting exact changes**: Commit 1 (`8a6b4309`) is the unmodified upstream snapshot at `949a935b`; Commit 2 (`8bb62c40`) applies the nanolized rewrite and documentation. Later commits change this document only.
 
 ---
 
