@@ -11,7 +11,7 @@
 [![License](https://img.shields.io/badge/license-Apache--2.0-4C7614?style=flat&labelColor=050607)](LICENSE)
 [![Verification Demo](https://img.shields.io/badge/demo-verification_report-76B900?style=flat&labelColor=050607)](https://nvlabs.github.io/nanolize/results/longlive/)
 
-A [*nanolize*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`; `LongLive-nanolized-v3`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
+A [*nanolize*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
 
 > The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 8a6b4309 8bb62c40` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
@@ -29,7 +29,7 @@ A [*nanolize*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`N
 | **Source Code Size** | **−72.3%** source tokens (combining rewrite & omitting unselected training modules) · `16,239 → 4,326` Python lines (**−73.4%**) · `53 → 29` Python files |
 | **Kept Verbatim** | `10` config/example/script/license files (`.gitignore`, `LICENSE`, `configs/longlive_*.yaml`, `example/*`, `inference.sh`, `interactive_inference.sh`, `wan/modules/__init__.py`) |
 | **Behavior Checks** | **36 / 36 passed** (`38` test & golden fixture files included under `tests/`: CPU unit tests, GPU end-to-end tests with `3` golden `.npz` baselines, and `33` contract/scenario/benchmark files under `tests/nanolize_contracts/`) |
-| **Harness & Agent** | *nanolize* (`LongLive-nanolized-v3`) · Claude Fable 5.2 (`scope=selected`, inference-only) · `$140.00` · `5h 59min` |
+| **Rewrite cost and wall time** | `$140.00` · `5h 59min` |
 | **Interactive Demo** | [nvlabs.github.io/nanolize/results/longlive/](https://nvlabs.github.io/nanolize/results/longlive/) |
 
 ---
@@ -56,7 +56,7 @@ Measured across non-test source files (excluding `tests/`; tiktoken `cl100k_base
 
 ## 3. Verification & Benchmarks
 
-### 3.1 Run Verification Summary (`LongLive-nanolized-v3`)
+### 3.1 Run Verification Summary (inference only)
 
 | Verification Track | Result | Notes |
 |---|---|---|
