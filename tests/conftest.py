@@ -23,8 +23,8 @@ import pytest
 REPO = Path(__file__).resolve().parents[1]
 GOLDEN_DIR = Path(__file__).resolve().parent / "golden"
 
-DEFAULT_WAN_MODELS = "/lustre/fsw/portfolios/nvr/users/shyang/nanolize-work/weights/wan_models"
-DEFAULT_LONGLIVE_MODELS = "/lustre/fsw/portfolios/nvr/users/shyang/nanolize-work/weights/longlive_models"
+WAN_MODELS = Path(os.environ.get("LONGLIVE_WAN_MODELS", REPO / "wan_models")).expanduser().resolve()
+LONGLIVE_MODELS = Path(os.environ.get("LONGLIVE_MODELS", REPO / "longlive_models")).expanduser().resolve()
 
 
 def _cuda_available() -> bool:
@@ -45,8 +45,7 @@ def require_gpu():
 
 @pytest.fixture(scope="session")
 def model_dirs():
-    wan = Path(os.environ.get("LONGLIVE_WAN_MODELS", DEFAULT_WAN_MODELS))
-    ll = Path(os.environ.get("LONGLIVE_MODELS", DEFAULT_LONGLIVE_MODELS))
+    wan, ll = WAN_MODELS, LONGLIVE_MODELS
     missing = [str(p) for p in (wan / "Wan2.1-T2V-1.3B", ll / "models" / "longlive_base.pt",
                                 ll / "models" / "lora.pt") if not p.exists()]
     if missing:

@@ -12,9 +12,11 @@ import peft
 import torch
 from omegaconf import OmegaConf
 
+from conftest import LONGLIVE_MODELS
+
 REPO = Path(__file__).resolve().parents[3]
-LORA_PT = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/"
-               "longlive_models/models/lora.pt")
+
+LORA_PT = LONGLIVE_MODELS / "models" / "lora.pt"
 LAYERS = ["cross_attn.k", "cross_attn.o", "cross_attn.q", "cross_attn.v", "ffn.0", "ffn.2",
           "self_attn.k", "self_attn.o", "self_attn.q", "self_attn.v"]
 

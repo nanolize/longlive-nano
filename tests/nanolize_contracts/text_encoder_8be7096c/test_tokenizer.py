@@ -5,8 +5,9 @@ import torch
 from wan.modules import HuggingfaceTokenizer
 from wan.modules.tokenizers import HuggingfaceTokenizer as HuggingfaceTokenizerDirect
 
-PATH = ("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/wan_models/"
-        "Wan2.1-T2V-1.3B/google/umt5-xxl")
+from conftest import WAN_MODELS
+
+PATH = str(WAN_MODELS / "Wan2.1-T2V-1.3B" / "google" / "umt5-xxl")
 
 
 def test_package_and_module_export_the_same_class():

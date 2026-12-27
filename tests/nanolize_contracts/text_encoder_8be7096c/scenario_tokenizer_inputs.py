@@ -1,8 +1,13 @@
 """Inputs of HuggingfaceTokenizer whose results are recorded on the original."""
+import os
+from pathlib import Path
+
 from wan.modules import HuggingfaceTokenizer
 
-PATH = ("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/wan_models/"
-        "Wan2.1-T2V-1.3B/google/umt5-xxl")
+REPO = Path(__file__).resolve().parents[3]
+WAN_MODELS = Path(os.environ.get("LONGLIVE_WAN_MODELS", REPO / "wan_models")).expanduser().resolve()
+
+PATH = str(WAN_MODELS / "Wan2.1-T2V-1.3B" / "google" / "umt5-xxl")
 
 
 def both(tok, text, **kwargs):

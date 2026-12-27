@@ -13,14 +13,14 @@ from pathlib import Path
 import torch
 from omegaconf import OmegaConf
 
+from conftest import LONGLIVE_MODELS, WAN_MODELS
+
 REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-WEIGHTS = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights")
-WAN_MODELS = WEIGHTS / "wan_models"
-LONGLIVE_BASE = WEIGHTS / "longlive_models" / "models" / "longlive_base.pt"
-LORA = WEIGHTS / "longlive_models" / "models" / "lora.pt"
+LONGLIVE_BASE = LONGLIVE_MODELS / "models" / "longlive_base.pt"
+LORA = LONGLIVE_MODELS / "models" / "lora.pt"
 
 PREFIX = "generator.model."
 

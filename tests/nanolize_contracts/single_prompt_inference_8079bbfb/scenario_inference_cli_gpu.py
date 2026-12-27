@@ -84,8 +84,9 @@ import warnings
 import torch
 from safetensors.torch import save_file
 
-WAN_ASSETS = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/"
-                  "wan_models/Wan2.1-T2V-1.3B")
+WAN_MODELS = Path(os.environ.get("LONGLIVE_WAN_MODELS", REPO / "wan_models")).expanduser().resolve()
+
+WAN_ASSETS = WAN_MODELS / "Wan2.1-T2V-1.3B"
 DIM = 1536
 FFN = 32
 

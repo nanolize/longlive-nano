@@ -11,6 +11,8 @@ from pathlib import Path
 
 import pytest
 
+from conftest import WAN_MODELS
+
 REPO = Path(__file__).resolve().parents[3]
 PROGRAM = str(REPO / "inference.py")
 
@@ -145,8 +147,8 @@ import shlex
 import torch
 from safetensors.torch import save_file
 
-WAN_ASSETS = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/"
-                  "wan_models/Wan2.1-T2V-1.3B")
+
+WAN_ASSETS = WAN_MODELS / "Wan2.1-T2V-1.3B"
 DIM = 1536
 FFN = 32
 

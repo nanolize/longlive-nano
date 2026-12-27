@@ -13,6 +13,8 @@
 
 A [*nanolize*](https://nvlabs.github.io/nanolize/) inference-only rewrite of [`NVlabs/LongLive`](https://github.com/NVlabs/LongLive/tree/949a935b34b19c0a6f6a88ddea62fd7ac3dff192) (`v1.0`, commit `949a935b`) — **72.3% fewer source tokens** (`53 → 29` Python files, `16,239 → 4,326` lines, **−73.4%**), keeping all **3 video generation inference modes** (Base, Interactive prompt switching, and Infinity long-video generation) and passing all **36 / 36 frozen behavior checks**.
 
+> Size and verification results refer to the evaluated snapshot (`8bb62c40`). The public tests and contract scenarios now accept local checkpoint directories.
+
 > The original upstream README is preserved in [`README.md`](README.md). To inspect the exact rewrite diff against the upstream snapshot, run `git diff 8a6b4309 8bb62c40` (the upstream snapshot and the rewrite, the first two commits of this repository).
 
 ---
@@ -65,10 +67,10 @@ Measured across non-test source files (excluding `tests/`; tiktoken `cl100k_base
 
 ### 3.2 Project-Page Demo Reference (H100 Video Equivalence & Speed)
 
-The interactive project-page demo at [nvlabs.github.io/nanolize/results/longlive/](https://nvlabs.github.io/nanolize/results/longlive/) evaluates the code of this repository against the original at the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`), after delivery:
+The interactive project-page demo at [nvlabs.github.io/nanolize/results/longlive/](https://nvlabs.github.io/nanolize/results/longlive/) evaluates the code of this repository against the original at the same base branch (`NVlabs/LongLive` `v1.0`, `LongLive-1.3B` on `Wan2.1-T2V-1.3B`, single NVIDIA H100 in `bfloat16`).
 - **Pre-encoder frame equivalence**: `5,730 / 5,730` frames bit-identical across all 3 modes (Base 30s / 477 frames, Interactive 60s / 957 frames with 5 prompt switches, Infinity 90s / 1,431 frames).
 - **H100 speed**: Base `12.74 → 12.76 FPS` (`+0.2%`), Interactive `12.35 → 12.39 FPS` (`+0.4%`), Infinity `11.51 → 11.57 FPS` (`+0.6%`), single block generation `0.580 s → 0.582 s` (`+0.4%`); the original was run twice, and its two runs are `0.2%`–`0.3%` apart.
-- This repository specifically archives the updated **v3** delivery (`−72.3%` source tokens, `36 / 36` frozen behavior checks).
+- Results for the published version (`−72.3%` source tokens, `36 / 36` frozen behavior checks).
 
 ---
 
@@ -109,6 +111,12 @@ bash interactive_inference.sh
 
 ### Running Tests
 
+Place the Wan checkpoint in `wan_models/Wan2.1-T2V-1.3B/` and the LongLive checkpoints in
+`longlive_models/models/` under the repository root. To use other locations, set
+`LONGLIVE_WAN_MODELS` to the parent of `Wan2.1-T2V-1.3B/` and `LONGLIVE_MODELS` to the parent
+of `models/`. Put `longlive_base.pt` and `lora.pt` in `models/`. Standalone scenarios use the
+same Wan path. Some CPU tests require the published weights.
+
 ```bash
 # Run CPU unit tests and CPU contract tests
 python -m pytest tests/test_inference_units_cpu.py tests/nanolize_contracts/lora_adapter_1fb4e530 tests/nanolize_contracts/fm_solvers_6e0f9cce
@@ -136,7 +144,7 @@ python -m pytest tests
 - **Test & dependency scaffolding added**: `requirements-inference.txt`, `pytest.ini`, `tests/golden/*.npz`, and `tests/nanolize_contracts/` were added for reproducible verification.
 - **Non-functional repo files trimmed**: `assets/`, training configs/scripts, and docs were removed during nanolization.
 - **Preserved documentation**: Upstream [`README.md`](README.md) is kept at the repository root with a top notice linking here (with `assets/*` image links pointed at commit `949a935b`), and [`LICENSE`](LICENSE) is preserved verbatim.
-- **Inspecting exact changes**: Commit 1 (`8a6b4309`) is the unmodified upstream snapshot at `949a935b`; Commit 2 (`8bb62c40`) applies the nanolized rewrite and documentation. Later commits change this document only.
+- **Inspecting exact changes**: Commit 1 (`8a6b4309`) is the unmodified upstream snapshot at `949a935b`; Commit 2 (`8bb62c40`) applies the nanolized rewrite and documentation.
 
 ---
 

@@ -15,12 +15,12 @@ import torch
 from omegaconf import OmegaConf
 from safetensors import safe_open
 
+from conftest import WAN_MODELS
+
 REPO = Path(__file__).resolve().parents[3]
 if str(REPO) not in sys.path:
     sys.path.insert(0, str(REPO))
 
-WEIGHTS = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights")
-WAN_MODELS = WEIGHTS / "wan_models"
 WAN_DIR = WAN_MODELS / "Wan2.1-T2V-1.3B"
 
 PREFIX = "generator.model."

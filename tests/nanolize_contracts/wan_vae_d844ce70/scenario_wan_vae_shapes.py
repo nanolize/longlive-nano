@@ -1,10 +1,14 @@
 """What WanVAE (on the processor) returns for edge inputs: shapes and coarse values."""
+import os
 import warnings
+from pathlib import Path
 
 import torch
 
-CHECKPOINT = ("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/"
-              "weights/wan_models/Wan2.1-T2V-1.3B/Wan2.1_VAE.pth")
+REPO = Path(__file__).resolve().parents[3]
+WAN_MODELS = Path(os.environ.get("LONGLIVE_WAN_MODELS", REPO / "wan_models")).expanduser().resolve()
+
+CHECKPOINT = str(WAN_MODELS / "Wan2.1-T2V-1.3B" / "Wan2.1_VAE.pth")
 CACHE = {}
 
 

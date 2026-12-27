@@ -2,13 +2,11 @@
 
 Importing the project needs a CUDA driver, so this file asks for one GPU; everything it computes is on the CPU.
 """
-from pathlib import Path
-
 import pytest
 import torch
 from omegaconf import OmegaConf
 
-WAN_MODELS = Path("/lustre/fsw/portfolios/nvr/projects/nvr_elm_llm/users/shyang/nanolize-work/weights/wan_models")
+from conftest import WAN_MODELS
 
 
 class ZeroTextEncoder(torch.nn.Module):
